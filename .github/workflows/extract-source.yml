@@ -1,4 +1,6 @@
 
+    
+  
 name: Extract Null404 Source ZIP
 
 on:
@@ -7,103 +9,92 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: extract-null404-source-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   extract:
+    name: Extract and commit source
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # Create a repository secret named GH_WORKFLOW_TOKEN.
+          # The token must have access to this public repository and the
+          # classic PAT scopes: public_repo and workflow.
+          token: ${{ secrets.GH_WORKFLOW_TOKEN }}
+          fetch-depth: 0
 
-      - name: Safely extract source ZIP
+      - name: Verify and safely extract source ZIP
+        shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'PY'
-          import zipfile
-          import stat
           import shutil
+          import stat
+          import zipfile
           from pathlib import Path, PurePosixPath, PureWindowsPath
 
           archive = Path("Null404-AI-Studio-v1.1.0-source.zip")
+          max_files = 5000
+          max_uncompressed = 500 * 1024 * 1024  # 500 MiB
 
           if not archive.is_file():
-              raise SystemExit("Source ZIP not found")
+              raise SystemExit(f"Source archive not found: {archive}")
 
-          with zipfile.ZipFile(archive) as z:
-              files = []
+          with zipfile.ZipFile(archive) as zf:
+              entries = [item for item in zf.infolist() if not item.is_dir()]
 
-              for item in z.infolist():
-                  if item.is_dir():
-                      continue
+              if not entries:
+                  raise SystemExit("The ZIP archive contains no files.")
+              if len(entries) > max_files:
+                  raise SystemExit(f"Archive has too many files: {len(entries)}")
 
+              total_size = sum(item.file_size for item in entries)
+              if total_size > max_uncompressed:
+                  raise SystemExit(
+                      f"Uncompressed archive is too large: {total_size} bytes"
+                  )
+
+              validated = []
+              for item in entries:
                   name = item.filename
-                  p = PurePosixPath(name)
-                  wp = PureWindowsPath(name)
+                  posix_path = PurePosixPath(name)
+                  windows_path = PureWindowsPath(name)
 
                   if (
-                      p.is_absolute()
-                      or wp.is_absolute()
-                      or wp.drive
-                      or ".." in p.parts
-                      or ".." in wp.parts
-                      or not p.parts
+                      not name
+                      or posix_path.is_absolute()
+                      or windows_path.is_absolute()
+                      or windows_path.drive
+                      or ".." in posix_path.parts
+                      or ".." in windows_path.parts
+                      or not posix_path.parts
                   ):
-                      raise ValueError(f"Unsafe ZIP path: {name}")
+                      raise SystemExit(f"Unsafe ZIP path rejected: {name!r}")
 
-                  if ".git" in p.parts:
-                      raise ValueError(f"Unexpected Git metadata: {name}")
+                  if ".git" in posix_path.parts:
+                      raise SystemExit(f"Git metadata is not allowed in ZIP: {name}")
 
                   mode = item.external_attr >> 16
                   if stat.S_ISLNK(mode):
-                      raise ValueError(f"Symbolic link rejected: {name}")
+                      raise SystemExit(f"Symbolic link rejected: {name}")
 
-                  files.append((item, p))
+                  validated.append((item, posix_path))
 
-              if not files:
-                  raise ValueError("ZIP archive is empty")
-
-              first_parts = {p.parts[0] for _, p in files}
+              # Remove one common top-level directory only when every file
+              # is inside that same directory.
+              first_parts = {path.parts[0] for _, path in validated}
               strip_root = (
                   len(first_parts) == 1
-                  and all(len(p.parts) > 1 for _, p in files)
+                  and all(len(path.parts) > 1 for _, path in validated)
               )
 
               extracted = 0
-
-              for item, p in files:
+              for item, path in validated:
                   relative = (
-                      PurePosixPath(*p.parts[1:])
-                      if strip_root
-                      else p
-                  )
 
-                  target = Path(*relative.parts)
-
-                  if target.exists():
-                      raise FileExistsError(
-                          f"Refusing to overwrite existing file: {target}"
-                      )
-
-                  target.parent.mkdir(parents=True, exist_ok=True)
-
-                  with z.open(item) as src, target.open("xb") as dst:
-                      shutil.copyfileobj(src, dst)
-
-                  extracted += 1
-
-          print(f"Successfully extracted {extracted} files.")
-          PY
-
-      - name: Commit extracted source
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add -A
-
-          if git diff --cached --quiet; then
-            echo "No new files to commit."
-            exit 0
-          fi
-
-          git commit -m "Extract Null404 AI Studio source archive"
-          git push
