@@ -87,7 +87,9 @@ jobs:
             -DBUILD_TESTING=ON
           cmake --build build --parallel 2
 
-      - name: Run tests
+      - name: Run tests (headless Qt)
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           set -euo pipefail
           if ctest --test-dir build --output-on-failure; then
