@@ -1,0 +1,131 @@
+name: Build Null404 AI Studio DEB
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Null404-AI-Studio-v1.1.0-source.zip"
+      - ".github/workflows/build-deb.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: null404-deb-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config qt6-base-dev \
+            qt6-tools-dev qt6-tools-dev-tools libgl1-mesa-dev \
+            libxkbcommon-dev zlib1g-dev dpkg-dev file unzip
+
+      - name: Extract source archive safely
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s Null404-AI-Studio-v1.1.0-source.zip
+          python3 - <<'PY'
+          import stat, zipfile
+          from pathlib import Path, PurePosixPath, PureWindowsPath
+          archive = Path("Null404-AI-Studio-v1.1.0-source.zip")
+          out = Path("source")
+          out.mkdir()
+          with zipfile.ZipFile(archive) as z:
+              files = [x for x in z.infolist() if not x.is_dir()]
+              if not files or len(files) > 5000:
+                  raise SystemExit("Invalid archive file count")
+              if sum(x.file_size for x in files) > 500 * 1024 * 1024:
+                  raise SystemExit("Archive exceeds 500 MiB expanded size")
+              validated = []
+              for x in files:
+                  p = PurePosixPath(x.filename)
+                  wp = PureWindowsPath(x.filename)
+                  if (not x.filename or p.is_absolute() or wp.is_absolute()
+                      or wp.drive or ".." in p.parts or ".." in wp.parts
+                      or ".git" in p.parts or stat.S_ISLNK(x.external_attr >> 16)):
+                      raise SystemExit(f"Unsafe ZIP entry: {x.filename!r}")
+                  validated.append((x, p))
+              roots = {p.parts[0] for _, p in validated}
+              strip = len(roots) == 1 and all(len(p.parts) > 1 for _, p in validated)
+              for x, p in validated:
+                  rel = Path(* (p.parts[1:] if strip else p.parts))
+                  if not rel.parts or rel.as_posix().startswith(".github/workflows/"):
+                      continue
+                  dest = out / rel
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(x) as src, dest.open("xb") as dst:
+                      dst.write(src.read())
+          PY
+          echo "Extracted source tree:"
+          find source -maxdepth 3 -type f | sort | head -200
+
+      - name: Configure and compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          CMAKE_FILE="$(find source -name CMakeLists.txt -not -path '*/build/*' -print -quit)"
+          if [ -z "$CMAKE_FILE" ]; then
+            echo "::error::No CMakeLists.txt found in the source ZIP."
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$CMAKE_FILE")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          cmake -S "$PROJECT_DIR" -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DBUILD_TESTING=ON
+          cmake --build build --parallel 2
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          if ctest --test-dir build --output-on-failure; then
+            echo "CTest completed."
+          else
+            echo "::error::CTest failed."
+            exit 1
+          fi
+
+      - name: Install into package staging directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          DESTDIR="$PWD/pkgroot" cmake --install build
+          if ! find pkgroot -type f | grep -q .; then
+            echo "::error::CMake install produced no files; refusing to create an empty DEB."
+            exit 1
+          fi
+          mkdir -p pkgroot/DEBIAN
+          cat > pkgroot/DEBIAN/control <<'EOF'
+          Package: null404-ai-studio
+          Version: 0.1.0
+          Section: graphics
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Null404 Project
+          Depends: libc6, libstdc++6, libqt6widgets6, libqt6gui6, libqt6core6
+          Description: Null404 AI Studio
+           Desktop application foundation for AI-assisted filmmaking.
+          EOF
+          dpkg-deb --root-owner-group --build pkgroot Null404-AI-Studio_0.1.0_amd64.deb
+          dpkg-deb --info Null404-AI-Studio_0.1.0_amd64.deb
+          dpkg-deb --contents Null404-AI-Studio_0.1.0_amd64.deb
+
+      - name: Upload DEB package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Null404-AI-Studio-DEB
+          path: Null404-AI-Studio_0.1.0_amd64.deb
+          if-no-files-found: error
+          retention-days: 14
