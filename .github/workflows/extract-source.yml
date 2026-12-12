@@ -1,0 +1,109 @@
+
+name: Extract Null404 Source ZIP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Safely extract source ZIP
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          import stat
+          import shutil
+          from pathlib import Path, PurePosixPath, PureWindowsPath
+
+          archive = Path("Null404-AI-Studio-v1.1.0-source.zip")
+
+          if not archive.is_file():
+              raise SystemExit("Source ZIP not found")
+
+          with zipfile.ZipFile(archive) as z:
+              files = []
+
+              for item in z.infolist():
+                  if item.is_dir():
+                      continue
+
+                  name = item.filename
+                  p = PurePosixPath(name)
+                  wp = PureWindowsPath(name)
+
+                  if (
+                      p.is_absolute()
+                      or wp.is_absolute()
+                      or wp.drive
+                      or ".." in p.parts
+                      or ".." in wp.parts
+                      or not p.parts
+                  ):
+                      raise ValueError(f"Unsafe ZIP path: {name}")
+
+                  if ".git" in p.parts:
+                      raise ValueError(f"Unexpected Git metadata: {name}")
+
+                  mode = item.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise ValueError(f"Symbolic link rejected: {name}")
+
+                  files.append((item, p))
+
+              if not files:
+                  raise ValueError("ZIP archive is empty")
+
+              first_parts = {p.parts[0] for _, p in files}
+              strip_root = (
+                  len(first_parts) == 1
+                  and all(len(p.parts) > 1 for _, p in files)
+              )
+
+              extracted = 0
+
+              for item, p in files:
+                  relative = (
+                      PurePosixPath(*p.parts[1:])
+                      if strip_root
+                      else p
+                  )
+
+                  target = Path(*relative.parts)
+
+                  if target.exists():
+                      raise FileExistsError(
+                          f"Refusing to overwrite existing file: {target}"
+                      )
+
+                  target.parent.mkdir(parents=True, exist_ok=True)
+
+                  with z.open(item) as src, target.open("xb") as dst:
+                      shutil.copyfileobj(src, dst)
+
+                  extracted += 1
+
+          print(f"Successfully extracted {extracted} files.")
+          PY
+
+      - name: Commit extracted source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No new files to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract Null404 AI Studio source archive"
+          git push
