@@ -30,9 +30,6 @@
           zlib
         ];
 
-        dontConfigure = true;
-        dontBuild = true;
-
         unpackPhase = ''
           runHook preUnpack
           mkdir -p source
